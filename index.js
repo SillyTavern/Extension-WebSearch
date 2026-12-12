@@ -247,6 +247,13 @@ async function onWebSearchPrompt(chat, _maxContext, _abort, type) {
     }
 
     const startTime = Date.now();
+    const { chatId, chat: originalChat } = getContext();
+    const lastMessage = originalChat.at(-1);
+    const isCurrentChat = () => {
+        const current = getContext();
+        return extension_settings.websearch.enabled && current.chatId === chatId &&
+            current.chat === originalChat && current.chat.at(-1) === lastMessage;
+    };
 
     try {
         console.debug('WebSearch: resetting the extension prompt');
@@ -254,7 +261,7 @@ async function onWebSearchPrompt(chat, _maxContext, _abort, type) {
 
         const isAvailable = await isSearchAvailable();
 
-        if (!isAvailable) {
+        if (!isAvailable || !isCurrentChat()) {
             return;
         }
 
@@ -289,7 +296,17 @@ async function onWebSearchPrompt(chat, _maxContext, _abort, type) {
             return;
         }
 
+        // Prompt indices exclude some system messages. Match the original before attaching files.
+        const candidates = originalChat.filter(message => message.is_user && !message.is_system && (
+            message === triggerMessage || (triggerMessage.extra && message.extra === triggerMessage.extra) ||
+            (triggerMessage.send_date != null && message.send_date === triggerMessage.send_date && message.name === triggerMessage.name)
+        ));
+        const messageId = candidates.length === 1 ? originalChat.indexOf(candidates[0]) : NaN;
+        const original = originalChat[messageId];
+        const originalText = original?.mes;
+        const isCurrent = () => isCurrentChat() && originalChat[messageId] === original && original?.mes === originalText;
         const { text, links, images } = await performSearchRequest(searchQuery, { useCache: true });
+        if (!isCurrent()) return;
 
         if (!text) {
             console.debug('WebSearch: search failed');
@@ -297,9 +314,9 @@ async function onWebSearchPrompt(chat, _maxContext, _abort, type) {
         }
 
         const hasVisitTargets = (Array.isArray(links) && links.length > 0) || (Array.isArray(images) && images.length > 0);
-        if (extension_settings.websearch.visit_enabled && triggerMessage && hasVisitTargets) {
-            const messageId = Number(triggerMessage.index);
-            const visitResult = await visitLinksAndAttachToMessage(searchQuery, links, images, messageId);
+        if (extension_settings.websearch.visit_enabled && Number.isInteger(messageId) && hasVisitTargets) {
+            const visitResult = await visitLinksAndAttachToMessage(searchQuery, links, images, messageId, isCurrent);
+            if (!isCurrent()) return;
 
             if (visitResult && visitResult.file) {
                 if (!triggerMessage.extra) {
@@ -319,6 +336,7 @@ async function onWebSearchPrompt(chat, _maxContext, _abort, type) {
             }
         }
 
+        if (!isCurrent()) return;
         // Insert the result into the prompt
         let template = extension_settings.websearch.insertionTemplate;
 
@@ -533,9 +551,10 @@ async function visitLinks(query, links) {
  * @param {string[]} links Web links to visit
  * @param {string[]} images Image links to visit
  * @param {number} messageId Message ID that triggered the search
+ * @param {() => boolean} isCurrent Whether the original message is still active
  * @returns {Promise<{fileContent: string, file: object}>} File content and file object
  */
-async function visitLinksAndAttachToMessage(query, links, images, messageId) {
+async function visitLinksAndAttachToMessage(query, links, images, messageId, isCurrent) {
     if (isNaN(messageId)) {
         console.debug('WebSearch: invalid message ID');
         return;
@@ -570,6 +589,7 @@ async function visitLinksAndAttachToMessage(query, links, images, messageId) {
                 const hasImageSwipes = Array.isArray(message.extra.image_swipes) && message.extra.image_swipes.length > 0;
                 if (!hasImage && !hasImageSwipes) {
                     const imageLinks = await visitImages(images);
+                    if (!isCurrent()) return;
                     if (imageLinks.length > 0) {
                         message.extra.title = query;
                         message.extra.image = imageLinks[0];
@@ -582,6 +602,7 @@ async function visitLinksAndAttachToMessage(query, links, images, messageId) {
                 const hasMedia = Array.isArray(message.extra.media) && message.extra.media.length > 0;
                 if (!hasMedia) {
                     const imageLinks = await visitImages(images);
+                    if (!isCurrent()) return;
                     if (imageLinks.length > 0) {
                         message.extra.media = imageLinks.map(url => ({ url: url, type: 'image', title: query }));
                         message.extra.media_index = 0;
@@ -596,6 +617,7 @@ async function visitLinksAndAttachToMessage(query, links, images, messageId) {
         }
     }
 
+    if (!isCurrent()) return;
     if (extension_settings.websearch.visit_target === VISIT_TARGETS.NONE) {
         console.debug('WebSearch: visit target is set to none');
         return;
@@ -615,7 +637,7 @@ async function visitLinksAndAttachToMessage(query, links, images, messageId) {
         if (extension_settings.websearch.visit_target === VISIT_TARGETS.DATA_BANK) {
             const fileExists = await isFileExistsInDataBank(query);
 
-            if (fileExists) {
+            if (!isCurrent() || fileExists) {
                 return;
             }
         }
@@ -623,7 +645,7 @@ async function visitLinksAndAttachToMessage(query, links, images, messageId) {
         const fileName = `websearch - ${query} - ${Date.now()}.txt`;
         const fileText = await visitLinks(query, links);
 
-        if (!fileText) {
+        if (!isCurrent() || !fileText) {
             return;
         }
 
@@ -634,6 +656,7 @@ async function visitLinksAndAttachToMessage(query, links, images, messageId) {
             const uniqueFileName = `${Date.now()}_${getStringHash(fileName)}.txt`;
             const fileUrl = await uploadFileAttachment(uniqueFileName, base64Data);
 
+            if (!isCurrent()) return;
             if (!fileUrl) {
                 console.debug('WebSearch: failed to upload the file');
                 return;
@@ -1283,20 +1306,24 @@ async function probeSeleniumSearchPlugin() {
  * @returns {Promise<{text:string, links: string[], images: string[]}>} Extracted text
  */
 async function performSearchRequest(query, options = { useCache: true }) {
-    // Check if the query is cached
-    const cacheKey = `query_${query}`;
-    const cacheLifetime = extension_settings.websearch.cacheLifetime;
-    const cachedResult = await storage.getItem(cacheKey);
-
-    if (options.useCache && cachedResult) {
-        console.debug('WebSearch: cached result found', cachedResult);
-        // Check if the cache is expired
-        if (cachedResult.timestamp + cacheLifetime * 1000 < Date.now()) {
-            console.debug('WebSearch: cached result is expired, requerying');
-            await storage.removeItem(cacheKey);
-        } else {
-            console.debug('WebSearch: cached result is valid');
-            return { text: cachedResult.text, links: cachedResult.links, images: cachedResult.images };
+    const settings = extension_settings.websearch;
+    const { source, budget, cacheLifetime, include_images, extras_engine } = settings;
+    const useCache = options.useCache && Number.isFinite(cacheLifetime) && cacheLifetime > 0;
+    const backend = source === WEBSEARCH_SOURCES.SEARXNG ? [settings.searxng_url, settings.searxng_preferences]
+        : source === WEBSEARCH_SOURCES.EXTRAS ? getApiUrl()
+        : source === WEBSEARCH_SOURCES.KOBOLDCPP ? textgenerationwebui_settings.server_urls[textgen_types.KOBOLDCPP]
+        : null;
+    const scope = getStringHash(JSON.stringify([source, budget, include_images, extras_engine, backend]));
+    const cacheKey = 'query_v2_' + scope + '_' + query;
+    if (useCache) {
+        try {
+            const cached = await storage.getItem(cacheKey);
+            if (cached && Number.isFinite(cached.timestamp) && cached.timestamp + cacheLifetime * 1000 > Date.now()
+                && typeof cached.text === 'string' && Array.isArray(cached.links) && Array.isArray(cached.images)) {
+                return { text: cached.text, links: cached.links, images: cached.images };
+            }
+        } catch (error) {
+            console.warn('WebSearch: cache read failed', error);
         }
     }
 
@@ -1305,7 +1332,7 @@ async function performSearchRequest(query, options = { useCache: true }) {
      */
     async function callSearchSource() {
         try {
-            switch (extension_settings.websearch.source) {
+            switch (source) {
                 case WEBSEARCH_SOURCES.SERPAPI:
                     return await doSerpApiQuery(query);
                 case WEBSEARCH_SOURCES.EXTRAS:
@@ -1332,7 +1359,6 @@ async function performSearchRequest(query, options = { useCache: true }) {
     }
 
     const { textBits, links, images } = await callSearchSource();
-    const budget = extension_settings.websearch.budget;
     let text = '';
 
     for (let i of textBits.filter(onlyUnique)) {
@@ -1350,7 +1376,8 @@ async function performSearchRequest(query, options = { useCache: true }) {
 
             text += i + '\n';
         }
-        if (text.length > budget) {
+        if (text.length >= budget) {
+            text = text.slice(0, Math.max(0, budget)).replace(/[\uD800-\uDBFF]$/, '');
             break;
         }
     }
@@ -1367,13 +1394,12 @@ async function performSearchRequest(query, options = { useCache: true }) {
     console.log(`WebSearch: extracted text (length = ${text.length}, budget = ${budget})`, text);
 
     // Save the result to cache
-    if (options.useCache) {
-        await storage.setItem(cacheKey, {
-            text: text,
-            links: links,
-            images: images,
-            timestamp: Date.now(),
-        });
+    if (useCache) {
+        try {
+            await storage.setItem(cacheKey, { text, links, images, timestamp: Date.now() });
+        } catch (error) {
+            console.warn('WebSearch: cache write failed', error);
+        }
     }
 
     return { text, links, images };
