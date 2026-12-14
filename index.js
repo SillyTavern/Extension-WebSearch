@@ -1358,7 +1358,11 @@ async function performSearchRequest(query, options = { useCache: true }) {
         }
     }
 
-    const { textBits, links, images } = await callSearchSource();
+    const searchResult = await callSearchSource();
+    // Some source handlers return undefined on a non-OK HTTP response; treat it as an empty result.
+    const textBits = Array.isArray(searchResult?.textBits) ? searchResult.textBits : [];
+    const links = Array.isArray(searchResult?.links) ? searchResult.links : [];
+    const images = Array.isArray(searchResult?.images) ? searchResult.images : [];
     let text = '';
 
     for (let i of textBits.filter(onlyUnique)) {
