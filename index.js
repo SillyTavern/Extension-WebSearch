@@ -16,6 +16,22 @@ const { ensureMessageMediaIsArray } = SillyTavern.getContext();
 const supportsMediaArrays = typeof ensureMessageMediaIsArray === 'function';
 
 const storage = localforage.createInstance({ name: 'SillyTavern_WebSearch' });
+let cacheRevision = 0;
+let cacheMutations = Promise.resolve();
+
+// Serialize mutations so a write already in progress cannot complete after a clear.
+async function mutateSearchCache(operation) {
+    const pending = cacheMutations.then(operation);
+    // Keep later mutations usable after a storage failure.
+    cacheMutations = pending.catch(() => {});
+    return pending;
+}
+
+async function clearSearchCache() {
+    cacheRevision++;
+    await mutateSearchCache(() => storage.clear());
+}
+
 const extensionPromptMarker = '___WebSearch___';
 
 const WEBSEARCH_SOURCES = {
@@ -1315,10 +1331,12 @@ async function performSearchRequest(query, options = { useCache: true }) {
         : null;
     const scope = getStringHash(JSON.stringify([source, budget, include_images, extras_engine, backend]));
     const cacheKey = 'query_v2_' + scope + '_' + query;
+    const revision = cacheRevision;
     if (useCache) {
         try {
+            await cacheMutations;
             const cached = await storage.getItem(cacheKey);
-            if (cached && Number.isFinite(cached.timestamp) && cached.timestamp + cacheLifetime * 1000 > Date.now()
+            if (revision === cacheRevision && cached && Number.isFinite(cached.timestamp) && cached.timestamp + cacheLifetime * 1000 > Date.now()
                 && typeof cached.text === 'string' && Array.isArray(cached.links) && Array.isArray(cached.images)) {
                 return { text: cached.text, links: cached.links, images: cached.images };
             }
@@ -1400,7 +1418,11 @@ async function performSearchRequest(query, options = { useCache: true }) {
     // Save the result to cache
     if (useCache) {
         try {
-            await storage.setItem(cacheKey, { text, links, images, timestamp: Date.now() });
+            await mutateSearchCache(() => {
+                if (revision === cacheRevision) {
+                    return storage.setItem(cacheKey, { text, links, images, timestamp: Date.now() });
+                }
+            });
         } catch (error) {
             console.warn('WebSearch: cache write failed', error);
         }
@@ -1823,7 +1845,7 @@ jQuery(async () => {
     await renderRegexRules();
 
     registerDebugFunction('clearWebSearchCache', 'Clear the WebSearch cache', 'Removes all search results stored in the local cache.', async () => {
-        await storage.clear();
+        await clearSearchCache();
         console.log('WebSearch: cache cleared');
         toastr.success('WebSearch: cache cleared');
     });
